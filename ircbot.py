@@ -16,6 +16,7 @@ CRLF = '\r\n'
 TIMEOUT = int(os.getenv('KB_DELAY') or 600)
 MAXSIZE = 1024 * 1024
 MAXCACHE = MAXSIZE * 1024
+MAXTRIES = 10  # consecutive failed connections before monitor gives up
 
 class IRCBot():
     '''
@@ -25,6 +26,7 @@ class IRCBot():
     also https://datatracker.ietf.org/doc/html/rfc2812
     '''
     # pylint: disable=too-many-instance-attributes
+    retry_delay = 3  # seconds; multiplied by number of consecutive tries
     def __init__(self, server=IRCSERVER, port=PORT,
                  nickname=None, realname=None):
         '''
@@ -36,7 +38,10 @@ class IRCBot():
         self.nickname = nickname or pwd.getpwuid(os.geteuid()).pw_name
         # NOTE: when we implement true p2p networking, realname should include
         # connection port (or maybe not, now that we're using KB_COMMS)
-        self.realname = realname or pwd.getpwuid(os.geteuid()).pw_gecos
+        # GECOS is often empty, and servers such as InspIRCd reject a USER
+        # command with an empty realname (461 Not enough parameters)
+        self.realname = (realname or pwd.getpwuid(os.geteuid()).pw_gecos
+                         or self.nickname)
         self.connect(server, port, self.nickname, self.realname)
         self.terminate = False
         daemon = threading.Thread(target=self.monitor, name='ircbot_daemon')
@@ -87,6 +92,39 @@ class IRCBot():
         self.nick(nickname)
         self.join(CHANNEL)
 
+    def readline(self):
+        '''
+        return next line from the server, or '' if the connection is lost
+        '''
+        try:
+            return self.stream.readline()
+        except OSError as problem:  # e.g. reset, or keepalive timeout
+            logging.warning('error reading from IRC server: %s', problem)
+            return ''
+
+    def reconnect(self, tries=1):
+        '''
+        replace the current connection with a new one
+
+        waits longer before each consecutive try, to avoid hammering the
+        server. a failure to connect is only logged: the next read from
+        the unconnected socket fails, and monitor() will try again
+        '''
+        logging.warning('lost IRC connection, reconnecting (try %d)', tries)
+        time.sleep(self.retry_delay * tries)
+        stale = (self.stream, self.client)
+        try:
+            self.connect(self.server, self.port, self.nickname, self.realname)
+        except OSError as problem:
+            logging.warning('could not reconnect to %s:%s: %s',
+                            self.server, self.port, problem)
+        finally:
+            for closable in stale:
+                try:
+                    closable.close()
+                except (AttributeError, OSError):
+                    pass
+
     def privmsg(self, target, message):
         '''
         simulates typing a message in ircII with no preceding command
@@ -134,18 +172,42 @@ class IRCBot():
         intended to run in a daemon thread
 
         set ircbot.terminate to True in order to shut it down
+
+        if the server closes the connection, reconnect rather than spin
+        on the empty string readline() returns at end of file. give up
+        after MAXTRIES consecutive connections that never got as far as
+        the server's welcome message.
+
+        >>> import io
+        >>> bot = IRCBot.__new__(IRCBot)
+        >>> bot.terminate, bot.retry_delay, bot.attempts = False, 0, 0
+        >>> def fake_reconnect(tries):
+        ...     bot.attempts += 1
+        ...     bot.stream = io.StringIO('ERROR :Closing link\\r\\n')
+        >>> bot.reconnect = fake_reconnect
+        >>> bot.stream = io.StringIO('')  # server already hung up
+        >>> bot.monitor()
+        >>> bot.attempts == MAXTRIES - 1
+        True
+        >>> bot.attempts = 0
+        >>> bot.stream = io.StringIO(':irc.example.com 001 me :Welcome\\r\\n')
+        >>> bot.terminate = True
+        >>> bot.monitor()  # returns at once without reading or reconnecting
+        >>> bot.attempts, bot.stream.tell()
+        (0, 0)
         '''
         logging.debug('ircbot monitoring incoming traffic')
         tries = 0
-        while tries < 10:
-            try:
-                received = self.stream.readline().rstrip()
-                tries = 0
-            except ConnectionResetError:
+        while not self.terminate:
+            received = self.readline()
+            if not received:  # end of file: server closed the connection
                 tries += 1
-                self.connect(self.server, self.port,
-                             self.nickname, self.realname)
+                if tries >= MAXTRIES:
+                    logging.error('giving up on IRC after %d tries', tries)
+                    break
+                self.reconnect(tries)
                 continue
+            received = received.rstrip()
             logging.info('received: %r, length: %d', received, len(received))
             end_message = len(received) < 510
             # make sure all words[n] references are accounted for
@@ -155,6 +217,8 @@ class IRCBot():
                 pong = received.replace('I', 'O', 1).rstrip() + CRLF
                 logging.info('sending: %r', pong)
                 self.client.send(pong.encode())
+            elif words[1] == '001':  # RPL_WELCOME: we are registered
+                tries = 0
             elif words[1] == 'JOIN' and matched:
                 CACHED['irc_id'] = words[0]
                 logging.info("CACHED['irc_id'] = %s", CACHED['irc_id'])
