@@ -76,6 +76,10 @@ class IRCBot():
     def connect(self, server, port, nickname, realname):
         '''
         connect to the server and identify ourselves
+
+        the channel is joined by monitor() once the server welcomes us:
+        servers such as InspIRCd answer a JOIN sent before then with
+        451 (You have not registered), and the bot never gets in
         '''
         self.client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         # enable keepalives at the socket (SOL_SOCKET) level
@@ -90,7 +94,6 @@ class IRCBot():
         self.client.connect((server, port))
         self.user(nickname, realname)
         self.nick(nickname)
-        self.join(CHANNEL)
 
     def readline(self):
         '''
@@ -195,7 +198,18 @@ class IRCBot():
         >>> bot.monitor()  # returns at once without reading or reconnecting
         >>> bot.attempts, bot.stream.tell()
         (0, 0)
+        >>> sent = []
+        >>> bot.client = type('Socket', (), {'send': lambda self, data:
+        ...                                   sent.append(data)})()
+        >>> def hang_up(tries):
+        ...     bot.terminate = True
+        >>> bot.reconnect, bot.terminate = hang_up, False
+        >>> bot.stream = io.StringIO(':irc.example.com 001 me :Welcome\\r\\n')
+        >>> bot.monitor()  # joins the channel only once it is welcomed
+        >>> sent
+        [b'JOIN #kybyz\\r\\n']
         '''
+        # pylint: disable=too-many-statements
         logging.debug('ircbot monitoring incoming traffic')
         tries = 0
         while not self.terminate:
@@ -219,6 +233,7 @@ class IRCBot():
                 self.client.send(pong.encode())
             elif words[1] == '001':  # RPL_WELCOME: we are registered
                 tries = 0
+                self.join(CHANNEL)
             elif words[1] == 'JOIN' and matched:
                 CACHED['irc_id'] = words[0]
                 logging.info("CACHED['irc_id'] = %s", CACHED['irc_id'])
