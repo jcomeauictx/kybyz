@@ -31,6 +31,15 @@ class IRCBot():
                  nickname=None, realname=None):
         '''
         initialize the client
+
+        a server that can't be reached yet doesn't stop the bot from
+        starting; monitor() keeps trying to connect
+
+        >>> unused = socket.socket()
+        >>> unused.bind(('127.0.0.1', 0))  # bound, not listening: refused
+        >>> bot = IRCBot('127.0.0.1', unused.getsockname()[1], 'kb', 'kb')
+        >>> bot.terminate = True
+        >>> unused.close()
         '''
         self.client = self.stream = None  # set by connect()
         self.server = server
@@ -42,7 +51,14 @@ class IRCBot():
         # command with an empty realname (461 Not enough parameters)
         self.realname = (realname or pwd.getpwuid(os.geteuid()).pw_gecos
                          or self.nickname)
-        self.connect(server, port, self.nickname, self.realname)
+        # if the server can't be reached yet (no network at startup, or
+        # the server is down), don't raise: monitor() finds the socket
+        # unconnected and keeps trying, the same as after a lost connection
+        try:
+            self.connect(server, port, self.nickname, self.realname)
+        except OSError as problem:
+            logging.warning('could not connect to %s:%s: %s',
+                            server, port, problem)
         self.terminate = False
         daemon = threading.Thread(target=self.monitor, name='ircbot_daemon')
         daemon.daemon = True
