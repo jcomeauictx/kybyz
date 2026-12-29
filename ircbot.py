@@ -151,6 +151,15 @@ class IRCBot():
         target should be a channel name preceded by '#', or nick
 
         message should not have any embedded CRLFs, or non-ASCII characters.
+
+        >>> sent = []
+        >>> bot = IRCBot.__new__(IRCBot)
+        >>> bot.sendchunk = sent.append
+        >>> bot.privmsg('#kybyz', 'two words ' * 60)  # too long for one line
+        >>> len(sent) > 1
+        True
+        >>> all(line.startswith(b'PRIVMSG #kybyz :') for line in sent)
+        True
         '''
         sep = '\xa0'  # separates prefix from message
         logging.debug('message: %r', message)
@@ -165,7 +174,7 @@ class IRCBot():
                           for i in range(0, len(message), chunklength)]:
                 logging.debug('sending chunk %s', chunk)
                 self.sendchunk(
-                    ('PRIVMSG %s %s\r\n' % (target, chunk)).encode())
+                    ('PRIVMSG %s :%s\r\n' % (target, chunk)).encode())
 
     def sendchunk(self, chunk):
         '''
@@ -224,6 +233,16 @@ class IRCBot():
         >>> bot.monitor()  # joins the channel only once it is welcomed
         >>> sent
         [b'JOIN #kybyz\\r\\n']
+        >>> prefix = ':me!me@example.com PRIVMSG #kybyz :'
+        >>> post = '{"text":"%s"}' % ('two  words ' * 60)
+        >>> room = 510 - len(prefix)
+        >>> bot.stream = io.StringIO(''.join(
+        ...     prefix + post[i:i + room] + '\\r\\n'
+        ...     for i in range(0, len(post), room)))
+        >>> bot.terminate = False
+        >>> bot.monitor()  # puts a post sent in several chunks back together
+        >>> POSTS_QUEUE.pop() == post
+        True
         '''
         # pylint: disable=too-many-statements
         logging.debug('ircbot monitoring incoming traffic')
@@ -237,11 +256,12 @@ class IRCBot():
                     break
                 self.reconnect(tries)
                 continue
-            received = received.rstrip()
+            received = received.rstrip(CRLF)  # chunks can end with a space
             logging.info('received: %r, length: %d', received, len(received))
             end_message = len(received) < 510
             # make sure all words[n] references are accounted for
-            words = received.split() + ['', '', '']
+            # words[3] is the rest of the line, with its spacing unchanged
+            words = received.split(' ', 3) + ['', '', '']
             nickname, matched = check_username(words[0])
             if words[0] == 'PING':
                 pong = received.replace('I', 'O', 1).rstrip() + CRLF
@@ -258,13 +278,16 @@ class IRCBot():
                 privacy = 'public' if words[2] == CHANNEL else 'private'
                 logging.info('%s message received from %s:', privacy, sender)
                 # chop preceding ':' from ':this is a private message'
-                CACHED[sender] += ' '.join(words[3:])[1:].rstrip()
+                chunk = words[3][1:]
+                CACHED[sender] += chunk.rstrip() if end_message else chunk
                 # try decoding what we have so far
                 # gnupg will log a warning if unsuccessful
                 logging.debug('attempting to decode %s', CACHED[sender])
                 text, trustlevel = decrypt(CACHED[sender].encode())
                 logging.debug('text: %s, trustlevel: %s', text, trustlevel)
-                if text or end_message:
+                # plaintext always "decodes", even with more chunks to come
+                if (end_message or JSON.match(CACHED[sender])
+                        or (text and trustlevel != 'unencoded')):
                     text = text or CACHED[sender][:256].encode()
                     logging.info('(ignore any warnings above from gnupg; '
                                  'the message, once complete, was '
